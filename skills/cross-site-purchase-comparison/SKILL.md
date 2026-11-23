@@ -21,10 +21,10 @@ allowed-tools:
   - stage_blueprint_to_temp
   - stage_artifact_to_temp
 metadata:
-  version: 0.7.0
+  version: 0.7.2
 ---
 
-# cross-site-purchase-comparison (v0.7.0)
+# cross-site-purchase-comparison (v0.7.2)
 
 **Business question:** *Are different parts of the client paying different prices for the same thing, and which differences are worth investigating?*
 
@@ -99,18 +99,19 @@ What the person wants: a smooth conversation, the four plant files treated as th
 
 Every script result has a `case_card_text` field. **Paste it verbatim at the bottom of every reply while the case is open**, under the heading "Case card". It names the four plant files with a fingerprint each, the Gate 0 state, every answer recorded so far, and every later decision. The chat is the case's memory: the working folder can be emptied between turns, but the case card in the chat can always rebuild it. Never shorten it, never reword it.
 
-The result's `case_card` object also carries `setup_json_to_restore` and `decisions_json_to_restore`. If a file is missing on a later turn, rebuild it from the most recent case card in the chat (see "Do not rely on earlier turns").
+The card ends with `RESTORE setup.json: {...}` and, once a decision exists, `RESTORE decisions.json: {...}`. These are exact one-line copies of the working files, including the `approval` block. They are how a wiped folder is rebuilt (see "Do not rely on earlier turns"), so print them whole, on one line each, never wrapped or edited.
 
 ### The flow: four steps, no dead ends
 
 **Step 1: scan and ask (turn 1, person attaches the four plant CSVs).** Call `run_skill_script` with `--mode setup`. It writes nothing. Show:
 - one line per plant file: name, rows read, headers recognised (from `plain_summary` and `files`);
-- **all** `questions` in one numbered list, with the script's suggestion beside each ("the name contains 500: confirm?"). Tell them they can answer in any order and in plain words, and "I don't know" is a valid answer;
+- **all** `questions` in one numbered list, with the script's suggestion beside each ("the name contains 500: confirm?"). **The comparison window has no suggestion**: show the data range as information only (`data_range`) and ask for the agreed window. Never offer the data range as the answer. Tell them they can answer in any order and in plain words, and "I don't know" is a valid answer;
 - the case card.
 
 Do not ask one question per turn. Do not run the script again before they reply. Every unit in the files is a question, including `M`.
 
-**Step 2: record and continue (each reply).** Put each answer into `setup.json` (start from `setup_template` or the last case card's `setup_json_to_restore`; keep earlier answers; change only what they just said). Write it with `write_temp_file` (it is short), read it back with `read_temp_file`, then call `run_skill_script` with `--mode setup` **once**.
+**Step 2: record and continue (each reply).** Put each answer into `setup.json` (start from `setup_template`, or from the `RESTORE setup.json:` line of the last case card; keep earlier answers; change only what they just said). Write it with `write_temp_file` (it is short), read it back with `read_temp_file`, then call `run_skill_script` with `--mode setup` **once**.
+- Numbers: write a pack size as a plain number (`1000`). Write an FX rate with a decimal point (`"1.08"`). If the person writes `1,08`, ask which they mean; the script refuses it rather than reading it as 108.
 - `SETUP_NEEDS_INPUT`: say "Got it:" plus `recorded` in a few words, ask only the remaining `questions` together, add the case card.
 - `SETUP_READY`: go to step 3 in this same reply.
 
@@ -120,7 +121,7 @@ Do not ask one question per turn. Do not run the script again before they reply.
 3. Ask exactly: **"Do you approve these as the official rules and scope for this case? Say yes, or tell me what to change."**
 4. Add the case card.
 
-If they want a change, update `setup.json`, run `--mode setup` again and repeat step 3.
+If they want a change, update `setup.json`, run `--mode setup` again and repeat step 3. The old approval stops matching as soon as anything changes; replace it with the new `approval_template` once they approve again.
 
 **Step 4: approve and run, in the same turn.** When they say yes:
 1. Open `setup.json`, add the key `"approval"` with the value of `approval_template` from the last `SETUP_READY` result, **copied exactly, changing nothing**. If you no longer have that result, run `--mode setup` first, **in a turn of its own**, then do this step in the next turn.
@@ -143,8 +144,9 @@ After every run, quote the script's numbers exactly and finish with the case car
 On some turns the working folder is empty: the earlier uploads and even `setup.json` are gone. The chat is the only memory.
 
 - **At the start of every turn that runs the script**, call `list_temp_files` and read the real result. Never say a file is present or missing without that call.
-- **If `setup.json` is missing**, rebuild it from the latest case card in the chat (`setup_json_to_restore`, including the `approval` block if one exists). Do not re-ask the person anything. Read it back.
-- **If `decisions.json` is missing**, rebuild it from `decisions_json_to_restore` the same way.
+- **If `setup.json` is missing**, write the text after `RESTORE setup.json: ` from the latest case card in the chat into `setup.json`, character for character. Never rebuild it from the "Answers recorded" list: that list is a summary, and a hand-built file loses the `approval` block, so the script will refuse it and stop at Gate 0. Do not re-ask the person anything. Read it back.
+- **If `decisions.json` is missing**, write the text after `RESTORE decisions.json: ` the same way. If the person has just given a new decision (Gate 2 or Gate 3), add it to that restored content and change nothing else.
+- **If the latest card has no `RESTORE` line** (an older reply), say so and ask the person to paste the latest card. Do not guess an approval.
 - **If the plant files are missing**, say so in one plain sentence, ask the person to attach the four CSVs again, and stop. Do not re-type or relay the uploads with `write_temp_file`, and do not run the script. Once they are attached again the script compares their fingerprints with the approved ones: identical files continue without any re-approval.
 - **When you ask the person for a reply** that needs a script run, remind them to attach the plant CSVs with it.
 
@@ -232,7 +234,7 @@ Use only if `run_skill_script` is blocked for this skill and the user agrees to 
 ## Ready for another client
 Change only: the plant exports, `scope.json`, the rules pack (headers, specifications and item map, unit conversions, FX, bands) and `decisions.json`. No code changes. Replace the synthetic rules with the client's; never put client data in this folder.
 
-## Limits of v0.7.0 (be honest with the client)
+## Limits of v0.7.2 (be honest with the client)
 - One category (packaging labels), one price basis (per 1,000 labels), CSV input only. Excel files must be exported to CSV first.
 - Savings are scenarios. They don't confirm that a price is available at another plant's volume, location or terms. A buyer must confirm.
 - Column mapping uses exact aliases plus a person; there is no fuzzy header guessing.

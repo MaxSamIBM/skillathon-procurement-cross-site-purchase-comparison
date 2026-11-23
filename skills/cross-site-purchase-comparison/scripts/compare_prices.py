@@ -21,7 +21,7 @@ import sys
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-VERSION = "0.7.0"
+VERSION = "0.7.2"
 RULE_FILES = ("columns.json", "settings.json", "specs.csv", "item_map.csv",
               "spec_equivalences.csv", "abbreviations.csv", "unit_conversions.csv", "fx_rates.csv")
 RULES_FILE = "rules.json"
@@ -154,6 +154,20 @@ def _regular(path):
     if _VFS is not None:
         return path in _VFS
     return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _hash_plant(path):
+    """Fingerprint of a plant file's content. Ignores a byte-order mark, line-ending style and trailing blank space, so the same file
+    re-attached after the platform converts it to text keeps its fingerprint."""
+    if _VFS is not None:
+        raw = _VFS[path].encode("utf-8")
+    else:
+        with open(path, "rb") as f:
+            raw = f.read()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").rstrip()
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _hash(path):
@@ -745,7 +759,7 @@ def _sha_obj(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _case_text(plants, gate0, rules12, scope12, recorded, open_questions, decisions=None):
+def _case_text(plants, gate0, rules12, scope12, recorded, open_questions, decisions=None, restore_setup=None):
     """The case card as plain text. The agent prints it verbatim at the end of every reply, so the chat itself holds the whole case."""
     rows = [f"  - {x['plant']}: {x['file']} | {x['rows']} rows | fingerprint {x['sha256_12']}" for x in plants] or ["  - (no plant files attached)"]
     out = [f"CASE CARD (skill v{VERSION})", "Plant files on this case:", *rows,
@@ -759,12 +773,18 @@ def _case_text(plants, gate0, rules12, scope12, recorded, open_questions, decisi
         if isinstance(m, dict): gates.append(f"Gate 2: {m.get('plant', '?')} '{m.get('description', '?')}' {m.get('decision', '?')} by {m.get('by', '?')}")
     if d.get("gate3", {}).get("approved"): gates.append(f"Gate 3 signed by {d['gate3'].get('by', '?')}")
     out.append("Later decisions: " + ("; ".join(gates) if gates else "none yet"))
+    # One-line copies of the working files. After a wiped folder the agent writes these back unchanged (never retyped from the summary above).
+    if restore_setup:
+        slim = {k: v for k, v in restore_setup.items() if not k.startswith("_")}  # help text is not needed to restore
+        out.append("RESTORE setup.json: " + json.dumps(slim, separators=(",", ":"), sort_keys=True, ensure_ascii=False))
+    if decisions:
+        out.append("RESTORE decisions.json: " + json.dumps(decisions, separators=(",", ":"), sort_keys=True, ensure_ascii=False))
     return "\n".join(out)
 
 
 def _plant_card(scan_rows):
     idx = _index(_input_dir())
-    return [{"plant": r["plant"], "file": r["file"], "rows": r["rows"], "sha256_12": _hash(idx[r["file"]])[:12]} for r in scan_rows if r.get("file") in idx]
+    return [{"plant": r["plant"], "file": r["file"], "rows": r["rows"], "sha256_12": _hash_plant(idx[r["file"]])[:12]} for r in scan_rows if r.get("file") in idx]
 
 
 def _input_dir():
@@ -774,7 +794,7 @@ def _input_dir():
 def _scope_plant_hashes(scope):
     """sha256 of each plant file named in the scope that is present now. Names are only looked up in the folder listing."""
     idx = _index(_input_dir())
-    return {item["file"]: _hash(idx[item["file"]]) for item in scope.get("files", []) if item.get("file") in idx}
+    return {item["file"]: _hash_plant(idx[item["file"]]) for item in scope.get("files", []) if item.get("file") in idx}
 
 
 def _approval_token(pack, scope, plant_hashes):
@@ -845,7 +865,7 @@ def _run():
     report = {"skill": "cross-site-purchase-comparison", "version": VERSION,
               "run_at": dt.datetime.now().isoformat(timespec="seconds"), "status": None,
               "inputs": {"decisions_file": (decisions_name[2:] if decisions_name and decisions_name.startswith("./") else decisions_name) or "none (no decisions yet)",
-                         "files": [{"plant": x["plant"], "file": x["file"], "sha256": _hash(p)} for x, p in zip(files, resolved)],
+                         "files": [{"plant": x["plant"], "file": x["file"], "sha256": _hash_plant(p)} for x, p in zip(files, resolved)],
                          "rules_sha256": rules["fingerprints"]},
               "rules_provenance": rules["provenance"],
               "files": [{k: f[k] for k in ("plant", "file", "header_row", "mapping", "mapping_basis", "unmapped", "missing", "errors", "reconciliation")} for f in files]}
@@ -860,7 +880,7 @@ def _run():
             for fname, content in (("rules.json", built_setup["pack"]), ("scope.json", built_setup["scope"])):
                 _emit(os.path.join(OUT_DIR, fname), json.dumps(content, indent=2, ensure_ascii=False) + "\n")
     report["case_card"] = {
-        "plant_files": [{"plant": x["plant"], "file": x["file"], "sha256_12": _hash(p)[:12], "rows_loaded": x["reconciliation"]["rows_loaded"],
+        "plant_files": [{"plant": x["plant"], "file": x["file"], "sha256_12": _hash_plant(p)[:12], "rows_loaded": x["reconciliation"]["rows_loaded"],
                          "loaded_amount": x["reconciliation"]["loaded_amount"], "total_check": x["reconciliation"]["total_check"]}
                         for x, p in zip(files, resolved)],
         "gate0": ("approved by " + approval_by) if approval_by else ("open" if built_setup is not None else "not used (rules and scope were supplied)"),
@@ -873,7 +893,7 @@ def _run():
     report["case_card_text"] = _case_text(
         [{"plant": c["plant"], "file": c["file"], "rows": c["rows_loaded"], "sha256_12": c["sha256_12"]} for c in report["case_card"]["plant_files"]],
         report["case_card"]["gate0"], report["case_card"]["rules_sha256_12"], report["case_card"]["scope_sha256_12"],
-        report["case_card"]["answers_recorded"], 0, decisions)
+        report["case_card"]["answers_recorded"], 0, decisions, report["case_card"]["setup_json_to_restore"])
     if gate0_open:
         report.update(status="STOPPED_AT_GATE_0", gate0_open=gate0_open, counts={"lines_loaded": len(lines)})
         _produce(OUT_DIR, report, lines, [], [], True)
@@ -1405,9 +1425,21 @@ def _answered(v):
     return v is not None and not (isinstance(v, str) and v.strip() in ("", ASK))
 
 
-def _positive_number(v):
+_THOUSANDS = re.compile(r"^\d{1,3}(,\d{3})+(\.\d+)?$")
+_LABEL_WORDS = re.compile(r"^\s*([0-9][0-9,]*(?:\.\d+)?)\s*(?:labels?|pcs|pieces|stk)?\s*$", re.IGNORECASE)
+
+
+def _positive_number(v, allow_commas=True):
+    """A positive number from a person's answer. A comma is accepted only as a proper thousands separator ('1,000');
+    '1,08' is refused rather than read as 108. With allow_commas=False (exchange rates) any comma is refused."""
+    text = str(v).strip()
+    m = _LABEL_WORDS.match(text)
+    if m:
+        text = m.group(1)
+    if "," in text and (not allow_commas or not _THOUSANDS.match(text)):
+        return None
     try:
-        d = Decimal(str(v).replace(",", "").strip())
+        d = Decimal(text.replace(",", ""))
     except (InvalidOperation, ValueError):
         return None
     return d if d > 0 else None
@@ -1485,10 +1517,10 @@ def _build_setup():
         w0, w1 = (_iso(win.get("start")) if _answered(win.get("start")) else None), (_iso(win.get("end")) if _answered(win.get("end")) else None)
         if w0 and w1 and w0 <= w1:
             scope["window"] = {"start": w0, "end": w1}
-            recorded.append(f"window: {w0} to {w1}")
+            recorded.append(f"window: {w0} to {w1} (the files hold purchases from {scan_lo} to {scan_hi}" + (")" if (scan_lo and scan_hi and w0 <= scan_lo and w1 >= scan_hi) else "; lines outside the window are excluded)"))
         else:
             ask("window", f"Which purchase dates should be compared (start and end, YYYY-MM-DD)? The files hold purchases from {scan_lo} to {scan_hi}. "
-                          "Use the client's agreed window, not just the range in the data.", "window", suggest={"start": scan_lo, "end": scan_hi})
+                          "Use the client's agreed window, not the range in the data: a window that is wider or narrower than the agreed one changes the savings.", "window", data_range={"start": scan_lo, "end": scan_hi})
         tpl["window"] = {"start": w0 or ASK, "end": w1 or ASK}
         if not (w0 and w1):
             scope["window"] = {"start": scan_lo, "end": scan_hi}
@@ -1551,7 +1583,7 @@ def _build_setup():
     for need in [n for n in base["needs"] if n["kind"] == "fx_rate"]:
         cur = need["currency"]
         a = fxs.get(cur) if isinstance(fxs.get(cur), dict) else {}
-        rate = _positive_number(a.get("rate")) if _answered(a.get("rate")) else None
+        rate = _positive_number(a.get("rate"), allow_commas=False) if _answered(a.get("rate")) else None
         as_of = _iso(a.get("as_of")) if _answered(a.get("as_of")) else None
         tpl_fx[cur] = {"rate": _num_text(rate) if rate else ASK, "as_of": as_of or ASK, "note": a.get("note", "")}
         if rate and as_of and reporting_final:
@@ -1559,7 +1591,7 @@ def _build_setup():
                                        "reporting_currency": reporting_final, "as_of": as_of, "source_note": a.get("note") or f"Confirmed by {by}", "source": "user_confirmed"})
             recorded.append(f"exchange rate {cur} to {reporting_final}: {_num_text(rate)} as of {as_of}")
         else:
-            ask("fx_rate", need["ask"] + " Give the rate, its date (YYYY-MM-DD) and where it comes from.", f"fx_rates.{cur}", currency=cur)
+            ask("fx_rate", need["ask"] + " Give the rate with a decimal point (for example 1.08, not 1,08), its date (YYYY-MM-DD) and where it comes from.", f"fx_rates.{cur}", currency=cur)
     if tpl_fx:
         tpl["fx_rates"] = tpl_fx
     # Freight terms and settings
@@ -1667,7 +1699,7 @@ def setup():
            "plain_summary": (f"{len(qs)} question(s) still open." if qs else "Everything is answered. rules.json and scope.json are built and tagged user_confirmed."),
            "questions": qs, "recorded": built["recorded"], "setup_template": built["template"], "wrote_files": []}
     plants = _plant_card(built["base"]["scan"])
-    out["case_card_text"] = _case_text(plants, "open", "", "", built["recorded"], len(qs), None)
+    out["case_card_text"] = _case_text(plants, "open", "", "", built["recorded"], len(qs), None, _setup_answers() or None)
     if qs:
         out["next_step"] = ("Ask ALL open questions in one message, in plain language. When the person answers, put every answer into setup.json "
                             "(start from setup_template, write the whole file once) and run --mode setup once more.")
@@ -1684,7 +1716,7 @@ def setup():
         out["wrote_files"] = written
         tok = _approval_token(built["pack"], built["scope"], _scope_plant_hashes(built["scope"]))
         out["approval_template"] = {"approved": True, "by": built["template"].get("confirmed_by", ""), **tok}
-        out["case_card_text"] = _case_text(plants, "built, waiting for the person's approval", tok["rules_sha256"][:12], tok["scope_sha256"][:12], built["recorded"], 0, None)
+        out["case_card_text"] = _case_text(plants, "built, waiting for the person's approval", tok["rules_sha256"][:12], tok["scope_sha256"][:12], built["recorded"], 0, None, _setup_answers() or None)
         out["next_step"] = ("Print rules.json and scope.json in full in the chat, then ask: 'Do you approve these as the official rules and scope?'. "
                             "On yes, copy approval_template into setup.json under the key 'approval' (change nothing in it), read setup.json back, and run --mode run once in the same turn. "
                             "Gate 0 approval also counts as the Gate 1 scope confirmation. Do not ask the questions again.")

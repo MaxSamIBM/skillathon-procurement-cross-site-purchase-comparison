@@ -146,11 +146,53 @@ class Setup(unittest.TestCase):
         d = self.folder()
         self.approve(d)
         path = os.path.join(d, "plant_A_purchases.csv")
-        with open(path, "a") as f:
-            f.write("\n")
+        raw = open(path, "rb").read()
+        self.assertIn(b",35,USD", raw)
+        with open(path, "wb") as f:  # a real edit: one price changed
+            f.write(raw.replace(b",35,USD", b",36,USD", 1))
         r = run(d, "run")
         self.assertEqual(r["status"], "STOPPED_AT_GATE_0")
         self.assertTrue(any("plant_A_purchases.csv" in g and "differs" in g for g in r["gate0_open"]), r["gate0_open"])
+
+    def test_text_conversion_of_a_plant_file_does_not_break_the_approval(self):
+        d = self.folder()
+        self.approve(d)
+        path = os.path.join(d, "plant_A_purchases.csv")
+        raw = open(path, "rb").read()
+        with open(path, "wb") as f:  # BOM, Windows line endings and trailing blank lines: what a text conversion can do
+            lf = raw.replace(b"\r\n", b"\n")  # normalise first so the CRLF version is clean whatever the repo copy uses
+            f.write(b"\xef\xbb\xbf" + lf.replace(b"\n", b"\r\n") + b"\r\n\r\n")
+        r = run(d, "run")
+        self.assertEqual(r["status"], "DRAFT", r.get("gate0_open") or r)
+
+    def test_decimal_comma_fx_rate_is_refused_not_read_as_108(self):
+        d = self.folder()
+        tpl = self.answered(d)
+        tpl["fx_rates"]["EUR"]["rate"] = "1,08"
+        write(d, "setup.json", tpl)
+        r = run(d, "setup")
+        self.assertEqual(r["status"], "SETUP_NEEDS_INPUT", r["status"])
+        self.assertTrue(any(q["topic"] == "fx_rate" for q in r["questions"]))
+
+    def test_thousands_comma_pack_size_is_accepted_and_bad_commas_refused(self):
+        d = self.folder()
+        tpl = self.answered(d)
+        tpl["unit_pack_sizes"]["M"] = "1,000 labels"
+        write(d, "setup.json", tpl)
+        self.assertEqual(run(d, "setup")["status"], "SETUP_READY")
+        tpl["unit_pack_sizes"]["M"] = "1,00"
+        write(d, "setup.json", tpl)
+        r = run(d, "setup")
+        self.assertTrue(any(q["topic"] == "unit_pack_size" for q in r["questions"]), r["status"])
+
+    def test_window_has_no_suggestion_only_the_data_range(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for n in PLANTS:
+            shutil.copy(os.path.join(EX, "inputs_csv", n), d)
+        q = [x for x in run(d, "setup")["questions"] if x["topic"] == "window"][0]
+        self.assertNotIn("suggest", q)
+        self.assertEqual(q["data_range"], {"start": "2025-09-15", "end": "2026-09-09"})
 
     def test_missing_plant_file_after_approval_is_named(self):
         d = self.folder()
@@ -215,6 +257,42 @@ class Setup(unittest.TestCase):
         r = run(d, "run")
         self.assertEqual(r["status"], "DRAFT", r)
         self.assertIn("plant_A_purchases.csv", r["case_card_text"])
+
+    def _restore_from_card(self, card_text, d):
+        """What the agent does after a wiped folder: copy the RESTORE lines from the printed card, unchanged."""
+        for line in card_text.splitlines():
+            for name in ("setup.json", "decisions.json"):
+                prefix = "RESTORE " + name + ": "
+                if line.startswith(prefix):
+                    with open(os.path.join(d, name), "w") as fh:
+                        fh.write(line[len(prefix):])
+
+    def test_wiped_folder_is_restored_from_the_printed_card_text_alone(self):
+        d = self.folder()
+        self.approve(d)
+        run(d, "run")
+        write(d, "decisions.json", {
+            "match_decisions": [{"plant": "Plant D", "description": "Lbl wht spec X", "decision": "approve", "by": ROLE}],
+            "gate3": {"approved": True, "by": "Procurement lead"}})
+        final = run(d, "run")
+        self.assertEqual(final["status"], "FINAL", final)
+        card_text = final["case_card_text"]
+        self.assertIn("RESTORE setup.json:", card_text)
+        self.assertIn("RESTORE decisions.json:", card_text)
+        wiped = self.folder()  # only the re-attached plant files; setup.json and decisions.json are gone
+        self._restore_from_card(card_text, wiped)
+        again = run(wiped, "run")
+        self.assertEqual(again["status"], "FINAL", again)
+        self.assertEqual([o["scenario_saving"] for o in again["opportunities"]], ["20000.00", "2112.00"])
+
+    def test_hand_rebuilt_setup_without_the_approval_is_refused(self):
+        d = self.folder()
+        self.approve(d)
+        tpl = json.load(open(os.path.join(d, "setup.json")))
+        tpl.pop("approval")
+        write(d, "setup.json", tpl)
+        r = run(d, "run")
+        self.assertEqual(r["status"], "STOPPED_AT_GATE_0", r)
 
     def test_supplied_rules_and_scope_still_work_without_setup(self):
         d = tempfile.mkdtemp()
