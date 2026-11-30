@@ -21,10 +21,10 @@ allowed-tools:
   - stage_blueprint_to_temp
   - stage_artifact_to_temp
 metadata:
-  version: 0.7.2
+  version: 0.7.4
 ---
 
-# cross-site-purchase-comparison (v0.7.2)
+# cross-site-purchase-comparison (v0.7.4)
 
 **Business question:** *Are different parts of the client paying different prices for the same thing, and which differences are worth investigating?*
 
@@ -61,7 +61,7 @@ Templates and a worked example are in `examples/synthetic/`.
 
 ## How the script is run (Process Studio contract)
 
-- The script is `scripts/compare_prices.py`, declared in `scripts/manifest.json`. Only declared scripts and arguments are admitted; call it with **`run_skill_script`**. The one optional argument is `--mode` with the value `auto`, `demo`, `run`, `propose` or `setup`. Declare nothing else: any other flag is rejected before the script starts.
+- The script is `scripts/compare_prices.py`, declared in `scripts/manifest.json`. Only declared scripts and arguments are admitted; call it with **`run_skill_script`**. The one optional argument is `--mode` with the value `auto`, `demo`, `run` or `setup`. Declare nothing else: any other flag is rejected before the script starts.
 - It is deliberately **not** named `generate_*`, so it is never auto-run. You orchestrate it: **one call per turn**, with the person's reply in between (Gate 0 answers, Gate 1, DRAFT, FINAL).
 - The script runs with the run's temp folder as its working directory. **Files the user attached are already staged there**, named `uploaded_<original name>`, with `.txt` added to anything that is not `.md` or `.txt` (so `plant_A_purchases.csv` becomes `uploaded_plant_A_purchases.csv.txt`). The script understands those names. **Do not re-type or relay uploaded files with `write_temp_file`**: it is unreliable for anything you did not compose yourself.
 - The script prints one JSON result to stdout, and writes `out/run_report.json`, `out/opportunities.csv` and `out/needs_review.csv`. Quote its output; never paraphrase numbers.
@@ -172,7 +172,7 @@ The script tags every rule it builds from an answer as `"source": "user_confirme
 
 You may suggest but must ask about: column mapping, scope, candidate products, abbreviations, standard settings. You must never fill in: **pack sizes**, **FX rates**, **which specifications are equivalent**, the category. If the person states a value in chat ("a roll is 500 labels, use 1.08 for EUR"), that is their answer: record it. If they upload rules in another form (a spreadsheet, a price list), read it with `read_temp_file`, map it into `setup.json`, and show them what you recorded.
 
-`--mode propose` still exists as a raw scan. Prefer `--mode setup`.
+`--mode propose` (a raw scan) is not declared in the manifest and cannot be called on the platform. Use `--mode setup`.
 
 ## Mode 2: running the script on the user's files
 
@@ -234,7 +234,36 @@ Use only if `run_skill_script` is blocked for this skill and the user agrees to 
 ## Ready for another client
 Change only: the plant exports, `scope.json`, the rules pack (headers, specifications and item map, unit conversions, FX, bands) and `decisions.json`. No code changes. Replace the synthetic rules with the client's; never put client data in this folder.
 
-## Limits of v0.7.2 (be honest with the client)
+## What the script now refuses (v0.7.4)
+
+Report these messages to the person as they are. Do not work around them and do not edit the files to make them go away.
+
+- **Decimal commas.** A comma in a price or quantity is read only as a thousands separator (`1,000`). `35,00` or `1,5` is never read as a number: the plant stops at Gate 1 and the client is asked to re-export with a decimal point.
+- **The same plant twice.** Two files for one plant, or two files with identical content, stop the run. Attach each plant once.
+- **Identical rows.** A line that repeats an earlier line exactly (date, item, quantity, price) goes to Needs review as a possible duplicate.
+- **Sign-offs need a name.** `gate1`, `gate3` and every `match_decisions` entry must carry `by`. `confirmed` and `approved` must be `true` or `false`.
+- **Decisions must be exact.** `decision` is `approve` or `reject`, nothing else. A decision whose plant and description match no attached line is an error, never ignored.
+- **Auto mode.** With plant files, a rules file or a decisions file attached and no scope, the script runs Gate 0 setup, never the demo. The demo runs only with `--mode demo` or an empty folder.
+- **File formats.** UTF-8, Windows-1252 and Latin-1 files load (the encoding used is in the report). Comma, semicolon, tab and pipe separated files load. A CSV with no purchase columns (notes, an item master) is listed as "not used", not treated as a plant.
+- **Answers.** A pack size must be a whole number (not `1000.5` or `1e3`). An exchange rate outside 0.02 to 20 is asked again unless the answer carries `"confirm_unusual": true`.
+
+- **A window that excludes every line.** The run stops with `STOPPED_NO_LINES_IN_WINDOW` and shows the date range the files hold. Ask the person to check the window. Never widen it yourself.
+- **Row-count-only reconciliation.** If a plant file has no total row, R1 says "row count only (no stated total to check)". Say so; do not describe it as fully reconciled.
+- **Two scope sources.** If `scope.json` is attached next to `setup.json`, the Gate 0 message names it. Attach only one.
+- **Who answered and who approved.** The report and case card record both the role that gave the answers and the role that approved Gate 0.
+
+## Expected figures on the synthetic data
+
+The savings are the same on both paths. The line counts differ, because on the Gate 0 path SPEC-2 and SPEC-3 are left out.
+
+| Path | DRAFT | FINAL |
+|---|---|---|
+| Rules and scope supplied | Compared 8, Not compared 4, Needs review 5, Excluded 1 | Compared 10, Not compared 4, Needs review 3, Excluded 1 |
+| Gate 0 (answers, SPEC-1 approved, Plant D held) | Compared 8, Not compared 2, Needs review 7, Excluded 1 | Compared 10, Not compared 2, Needs review 5, Excluded 1 |
+
+Both paths give $20,000 (Plant A) and, after Gate 2, $2,112 (Plant D).
+
+## Limits of v0.7.4 (be honest with the client)
 - One category (packaging labels), one price basis (per 1,000 labels), CSV input only. Excel files must be exported to CSV first.
 - Savings are scenarios. They don't confirm that a price is available at another plant's volume, location or terms. A buyer must confirm.
 - Column mapping uses exact aliases plus a person; there is no fuzzy header guessing.

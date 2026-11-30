@@ -21,7 +21,7 @@ import sys
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-VERSION = "0.7.2"
+VERSION = "0.7.4"
 RULE_FILES = ("columns.json", "settings.json", "specs.csv", "item_map.csv",
               "spec_equivalences.csv", "abbreviations.csv", "unit_conversions.csv", "fx_rates.csv")
 RULES_FILE = "rules.json"
@@ -50,10 +50,30 @@ _VFS = None
 _OUT = None
 
 
+_ENCODINGS = {}
+
+
+def _decode(raw):
+    """UTF-8 first (a byte-order mark is dropped), then Windows-1252, then Latin-1 (which never fails). Returns (text, encoding used)."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp1252"), "cp1252"
+    except UnicodeDecodeError:
+        return raw.decode("latin-1"), "latin-1"
+
+
 def _open_text(path, encoding="utf-8", newline=None):
     if _VFS is not None:
         return io.StringIO(_VFS[path], newline=newline)
-    return open(path, newline=newline, encoding=encoding)
+    with open(path, "rb") as f:
+        text, used = _decode(f.read())
+    _ENCODINGS[path] = used
+    return io.StringIO(text, newline=newline)
 
 
 def _emit(path, text):
@@ -218,10 +238,51 @@ def _check_decisions(decisions):
     for gate in ("gate1", "gate3"):
         if gate in decisions and not isinstance(decisions[gate], dict):
             raise WorkflowError(f'"{gate}" must be an object such as {{"confirmed": true, "by": "<role>"}}')
+    for gate, flag in (("gate1", "confirmed"), ("gate3", "approved")):
+        g = decisions.get(gate)
+        if not isinstance(g, dict):
+            continue
+        if flag in g and not isinstance(g[flag], bool):
+            raise WorkflowError(f'"{gate}.{flag}" must be true or false, not {g[flag]!r}')
+        if g.get(flag) is True and not str(g.get("by", "")).strip():
+            raise WorkflowError(f'"{gate}" is {flag} but has no "by" (the role of the person who signed it off). A sign-off with nobody named is refused')
     if "match_decisions" in decisions and not isinstance(decisions["match_decisions"], list):
         raise WorkflowError('"match_decisions" must be a list')
     if "column_overrides" in decisions and not isinstance(decisions["column_overrides"], dict):
         raise WorkflowError('"column_overrides" must be an object keyed by plant')
+    for i, m in enumerate(decisions.get("match_decisions", []) or [], 1):
+        if not isinstance(m, dict):
+            raise WorkflowError(f"match_decisions #{i} must be an object with plant, description, decision and by")
+        for key in ("plant", "description", "by"):
+            if not isinstance(m.get(key), str) or not m[key].strip():
+                raise WorkflowError(f'match_decisions #{i} needs a non-empty "{key}"' + (" (who approved or rejected the match)" if key == "by" else ""))
+        verdict = str(m.get("decision", "")).strip().lower()
+        if verdict not in ("approve", "reject"):
+            raise WorkflowError(f'match_decisions #{i} ({m["plant"]}): "decision" must be exactly "approve" or "reject", not {m.get("decision")!r}')
+        m["decision"] = verdict
+
+
+def _sniff_delimiter(text):
+    """Comma, semicolon, tab or pipe: the one that splits the first lines into the most consistent number of columns. Comma wins ties."""
+    sample = [ln for ln in text.splitlines() if ln.strip()][:40]
+    best, best_score = ",", 0
+    for d in (",", ";", "\t", "|"):
+        widths = [w for w in (len(r) for r in csv.reader(sample, delimiter=d) if r) if w >= 2]
+        if not widths:
+            continue
+        modal = max(set(widths), key=lambda w: (widths.count(w), w))
+        score = widths.count(modal) * (modal - 1)
+        if score > best_score:
+            best, best_score = d, score
+    return best
+
+
+def _csv_table(path):
+    """(rows, delimiter) of a plant file, whatever its text encoding and delimiter."""
+    with _open_text(path, "utf-8-sig", newline="") as f:
+        text = f.read()
+    delim = _sniff_delimiter(text)
+    return list(csv.reader(io.StringIO(text, newline=""), delimiter=delim)), delim
 
 
 def _read_csv(path, required=()):
@@ -392,13 +453,24 @@ def _date(value, fmt):
     return "BAD"
 
 
-def _amount(value):
+_NUM_THOUSANDS = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
+_DEC_COMMA = re.compile(r"^-?\d+,\d{1,2}$|^-?\d{1,3}(\.\d{3})+,\d+$")
+
+
+def _amount(value, strict_commas=False):
+    """A number from a plant file. A comma is read only as a thousands separator ('1,000'), never as a decimal point:
+    '35,00' or '1,5' come back as "BAD" (flagged for review) instead of being read 100x or 10x too high.
+    In a semicolon-separated file (where a decimal comma is normal) any comma makes the value BAD."""
     if value is None or not str(value).strip():
         return None
+    text = str(value).strip()
+    if "," in text and (strict_commas or not _NUM_THOUSANDS.match(text)):
+        return "BAD"
     try:
-        return Decimal(str(value).replace(",", "").strip())
+        d = Decimal(text.replace(",", ""))
     except InvalidOperation:
         return "BAD"
+    return d if d.is_finite() else "BAD"
 
 
 def _load_file(plant, path, rules, overrides, date_format, label=None):
@@ -406,8 +478,9 @@ def _load_file(plant, path, rules, overrides, date_format, label=None):
     result = {"plant": plant, "file": label or os.path.basename(path), "header_row": None, "mapping": {},
               "mapping_basis": {}, "unmapped": [], "missing": [], "unknown": [], "errors": [],
               "rows": [], "skipped": [], "reconciliation": {}}
-    with _open_text(path, "utf-8-sig", newline="") as f:
-        source = list(csv.reader(f))
+    source, delim = _csv_table(path)
+    strict = delim == ";"
+    result["delimiter"], result["encoding"] = delim, _ENCODINGS.get(path, "utf-8")
     width = max((len(row) for row in source), default=0)
     source = [row + [""] * (width - len(row)) for row in source]
     best = None
@@ -451,22 +524,22 @@ def _load_file(plant, path, rules, overrides, date_format, label=None):
         index = col.get(field)
         return row[index].strip() if index is not None and index < len(row) else ""
 
-    lines = []
+    lines, dec_commas = [], []
     for rownum, row in enumerate(source[hdr + 1:], hdr + 2):
         vals = [v.strip() for v in row]
         if not any(vals):
             result["skipped"].append((rownum, "blank", None))
             continue
         first = next((x for x in vals if x), "")
-        qty_value = _amount(get(row, "quantity"))
+        qty_value = _amount(get(row, "quantity"), strict)
         if TOTAL_RE.search(first) and qty_value is None:
-            result["skipped"].append((rownum, first, _amount(get(row, "line_amount"))))
+            result["skipped"].append((rownum, first, _amount(get(row, "line_amount"), strict)))
             continue
         ln = {"plant": plant, "file": result["file"], "row": rownum, "date": None,
               "item_code": get(row, "item_code"), "description": get(row, "description"),
               "supplier": get(row, "supplier"), "quantity": qty_value, "unit": get(row, "purchase_unit"),
-              "unit_price": _amount(get(row, "unit_price")), "currency": get(row, "currency").upper(),
-              "freight": get(row, "freight_terms").upper(), "line_amount": _amount(get(row, "line_amount")),
+              "unit_price": _amount(get(row, "unit_price"), strict), "currency": get(row, "currency").upper(),
+              "freight": get(row, "freight_terms").upper(), "line_amount": _amount(get(row, "line_amount"), strict),
               "issues": [], "status": "ok", "spec_id": "", "canon": "", "match_status": "",
               "match_basis": "", "match_score": 0.0, "labels_per_unit": None, "conv_rule": "",
               "labels": None, "fx_rate": None, "fx_rule": "", "price": None, "amount_reporting": None,
@@ -485,7 +558,9 @@ def _load_file(plant, path, rules, overrides, date_format, label=None):
         for fld in ("quantity", "unit_price", "line_amount"):
             val = ln[fld]
             if val == "BAD":
-                flag(f"{fld.replace('_', ' ').capitalize()} '{get(row, fld)}' is not a number")
+                flag(f"{fld.replace('_', ' ').capitalize()} '{get(row, fld)}' is not a number (a comma is read only as a thousands separator such as 1,000, never as a decimal point)")
+                if _DEC_COMMA.match(get(row, fld)):
+                    dec_commas.append(rownum)
                 ln[fld] = None
         if ln["quantity"] is None:
             flag("Missing quantity")
@@ -512,13 +587,27 @@ def _load_file(plant, path, rules, overrides, date_format, label=None):
             flag = f"Quantity x price ({ln['quantity'] * ln['unit_price']}) does not equal line amount ({ln['line_amount']})"
             ln["issues"].append(flag)
             if ln["status"] == "ok": ln["status"] = "review"
+    if dec_commas:
+        result["errors"].append(f"{len(dec_commas)} value(s) use a decimal comma (for example '35,00'; rows {dec_commas[:8]}). The skill never guesses a decimal separator: "
+                                "ask the client to re-export with a decimal point, or fix those cells, then attach the file again")
+    seen_rows, dups = {}, []
+    for ln in lines:
+        key = (str(ln["date"]), ln["item_code"], ln["description"], str(ln["quantity"]), ln["unit"], str(ln["unit_price"]), ln["currency"],
+               ln["supplier"], ln["freight"], str(ln["line_amount"]))
+        if key in seen_rows:
+            dups.append(ln["row"])
+            ln["issues"].append(f"Identical to row {seen_rows[key]} (same date, item, quantity and price): possible duplicate. Confirm it is a real second order")
+            if ln["status"] == "ok":
+                ln["status"] = "review"
+        else:
+            seen_rows[key] = ln["row"]
     result["rows"] = lines
     result["reconciliation"] = {"rows_in_source": source_rows, "rows_loaded": len(lines),
         "rows_skipped": len(result["skipped"]), "skipped_detail": [f"row {r}: {label}" for r, label, _ in result["skipped"] if label != "blank"],
         "loaded_amount": loaded, "stated_total": stated,
         "total_check": "no total row in file" if stated is None else "PASS" if abs(loaded - stated) <= rules["tolerance"] else "FAIL",
         "row_check": "PASS" if source_rows == len(lines) + len(result["skipped"]) else "FAIL",
-        "arithmetic_mismatch_rows": arith}
+        "arithmetic_mismatch_rows": arith, "duplicate_rows": dups}
     return result
 
 
@@ -690,7 +779,10 @@ def _release_checks(files, lines, opportunities, rules):
     def add(cid, title, passed, detail):
         checks.append({"id": cid, "check": title, "result": "PASS" if passed else "FAIL", "detail": detail})
     bad = [f['file'] for f in files if f['reconciliation'].get('row_check') != 'PASS' or f['reconciliation'].get('total_check') == 'FAIL']
-    add("R1", "Every file reconciles to its source (rows and stated totals)", not bad, ", ".join(bad) or f"{len(files)} file(s) reconciled")
+    rows_only = [f["file"] for f in files if f["reconciliation"].get("total_check") == "no total row in file"]
+    detail = ", ".join(bad) or (f"{len(files)} file(s) reconciled" if not rows_only else
+                                f"{len(files)} file(s) reconciled; row count only (no stated total to check) for: {', '.join(rows_only)}")
+    add("R1", "Every file reconciles to its source (rows and stated totals)", not bad, detail)
     refs = {_rowref(ln): ln for ln in lines}
     missing = [r for o in opportunities for r in o["rows"] + o["benchmark_rows"] if r not in refs or refs[r]["outcome"] != "Compared"]
     add("R2", "Every finding traces to source file and row", not missing, ", ".join(missing[:5]) or "all row references checked")
@@ -812,7 +904,9 @@ def _check_approval(built, plant_hashes):
     now = _approval_token(built["pack"], built["scope"], plant_hashes)
     problems = []
     if ans.get("rules_sha256") != now["rules_sha256"] or ans.get("scope_sha256") != now["scope_sha256"]:
-        problems.append("The rules or scope changed after they were approved. Run --mode setup, show the new files and ask for approval again")
+        two = [n for n in SCOPE_NAMES if n in _index(os.curdir)]
+        problems.append("The rules or scope changed after they were approved. Run --mode setup, show the new files and ask for approval again"
+                        + (f". Note: {two[0]} is also attached and overrides the scope built from setup.json; attach only one scope source" if two else ""))
     old = ans.get("plant_files") if isinstance(ans.get("plant_files"), dict) else {}
     for name in sorted(set(old) | set(now["plant_files"])):
         if name not in now["plant_files"]:
@@ -843,6 +937,10 @@ def _run():
         name = item.get("file")
         if not isinstance(name, str) or not name.lower().endswith(".csv") or os.path.basename(name) != name:
             raise WorkflowError(f"Scope entry for {item.get('plant')!r} must give 'file' as a bare .csv file name")
+    plant_names = [str(i.get("plant", "")).strip().lower() for i in scope["files"]]
+    twice = sorted({n for n in plant_names if plant_names.count(n) > 1})
+    if twice:
+        raise WorkflowError(f"Plant(s) {twice} appear more than once in scope. Each plant needs exactly one file; a second file for the same plant would double its volume")
     rules = _load_rules(decisions)
     # Scope names are only ever compared with the folder listing; the files that get opened
     # are the listing's own entries, so scope text never becomes part of a path.
@@ -857,6 +955,12 @@ def _run():
         absent = [i["file"] for i in scope["files"] if i["file"] not in found]
         dir_label = f"{input_dir}/" if input_dir != os.curdir else "working directory"
         raise WorkflowError(f"CSV file(s) named in scope not found in {dir_label}: {absent}")
+    seen_hash = {}
+    for _, item, path in matched:
+        h = _hash_plant(path)
+        if h in seen_hash:
+            raise WorkflowError(f"{item['plant']} ({item['file']}) has exactly the same content as {seen_hash[h]}. The same file was attached twice, which would double the volume")
+        seen_hash[h] = f"{item['plant']} ({item['file']})"
     overrides = decisions.get("column_overrides", {})
     files, resolved = [], []
     for _, item, path in matched:
@@ -868,9 +972,10 @@ def _run():
                          "files": [{"plant": x["plant"], "file": x["file"], "sha256": _hash_plant(p)} for x, p in zip(files, resolved)],
                          "rules_sha256": rules["fingerprints"]},
               "rules_provenance": rules["provenance"],
-              "files": [{k: f[k] for k in ("plant", "file", "header_row", "mapping", "mapping_basis", "unmapped", "missing", "errors", "reconciliation")} for f in files]}
+              "files": [{k: f[k] for k in ("plant", "file", "header_row", "mapping", "mapping_basis", "unmapped", "missing", "errors", "reconciliation", "encoding")} for f in files]}
     lines = [ln for f in files for ln in f["rows"]]
     approval_by, gate0_open, built_setup = None, [], None
+    answered_by = (_setup_answers().get("confirmed_by") or "").strip() if _find_setup() else ""
     if _VFS is None and _find_setup():
         built_setup = _build_setup()
         approval_by, gate0_open = _check_approval(built_setup, _scope_plant_hashes(built_setup["scope"]))
@@ -883,7 +988,7 @@ def _run():
         "plant_files": [{"plant": x["plant"], "file": x["file"], "sha256_12": _hash_plant(p)[:12], "rows_loaded": x["reconciliation"]["rows_loaded"],
                          "loaded_amount": x["reconciliation"]["loaded_amount"], "total_check": x["reconciliation"]["total_check"]}
                         for x, p in zip(files, resolved)],
-        "gate0": ("approved by " + approval_by) if approval_by else ("open" if built_setup is not None else "not used (rules and scope were supplied)"),
+        "gate0": ("approved by " + approval_by + (f" (answers given by {answered_by})" if answered_by and answered_by != approval_by else "")) if approval_by else ("open" if built_setup is not None else "not used (rules and scope were supplied)"),
         "rules_sha256_12": (_sha_obj(built_setup["pack"])[:12] if built_setup is not None else ""),
         "scope_sha256_12": (_sha_obj(built_setup["scope"])[:12] if built_setup is not None else ""),
         "answers_recorded": built_setup["recorded"] if built_setup is not None else [],
@@ -916,8 +1021,22 @@ def _run():
         _produce(OUT_DIR, report, lines, [], [], False)
         return report
     reporting = scope["reporting_currency"].upper()
+    line_keys = {(ln["plant"].strip().lower(), _norm(ln["description"])) for ln in lines}
+    stray = [f"{d['plant']} / '{d['description']}'" for d in decisions.get("match_decisions", []) or []
+             if (d["plant"].strip().lower(), _norm(d["description"])) not in line_keys]
+    if stray:
+        raise WorkflowError(f"match_decisions name item(s) that are not in any attached file: {stray}. Check the plant name and the exact description (a decision that matches nothing is never ignored silently)")
     _match(lines, rules, decisions.get("match_decisions", []))
     _analyse(lines, rules, reporting, start, end)
+    if lines and all(ln["status"] == "excluded" for ln in lines):
+        dates = sorted(str(ln["date"]) for ln in lines if ln["date"])
+        for ln in lines:
+            ln["outcome"] = "Excluded"
+        report.update(status="STOPPED_NO_LINES_IN_WINDOW", counts={"Compared": 0, "Not compared": 0, "Needs review": 0, "Excluded": len(lines), "lines_loaded": len(lines)},
+                      gate1_open=[f"The comparison window {start} to {end} excludes every loaded line (the files hold purchases from {dates[0] if dates else '?'} to {dates[-1] if dates else '?'}). "
+                                  "Check the window with the person; do not widen it yourself"])
+        _produce(OUT_DIR, report, lines, [], [], True)
+        return report
     opportunities, groups = _rank(lines, rules)
     checks = _release_checks(files, lines, opportunities, rules)
     queue = _match_queue = []
@@ -939,7 +1058,7 @@ def _run():
                            {"gate": "Gate 2", "status": "open" if queue else "resolved", "pending_matches": len(queue)},
                            {"gate": "Gate 3", "status": "approved" if report["status"] == "FINAL" else "open", "by": gate3.get("by", "")}]
         if approval_by:
-            report["gates"].insert(0, {"gate": "Gate 0", "status": "approved", "by": approval_by, "rules_sha256_12": _sha_obj(built_setup["pack"])[:12],
+            report["gates"].insert(0, {"gate": "Gate 0", "status": "approved", "by": approval_by, "answers_given_by": answered_by, "rules_sha256_12": _sha_obj(built_setup["pack"])[:12],
                                        "scope_sha256_12": _sha_obj(built_setup["scope"])[:12], "held_for_gate2": unconfirmed[:20]})
         elif unconfirmed:
             report["gates"].insert(0, {"gate": "Gate 0", "status": "open", "unconfirmed_rules": len(unconfirmed), "which": unconfirmed[:20],
@@ -1061,8 +1180,7 @@ def _scan_file(plant, name, path, aliases):
             "unmapped_headers": [], "missing_required": [], "problems": [], "date_format": None, "date_ambiguous": [],
             "date_min": None, "date_max": None, "units": {}, "currencies": {}, "freight_terms": {},
             "item_codes": [], "descriptions": []}
-    with _open_text(path, "utf-8-sig", newline="") as f:
-        source = list(csv.reader(f))
+    source, _delim = _csv_table(path)
     width = max((len(r) for r in source), default=0)
     source = [r + [""] * (width - len(r)) for r in source]
     best = None
@@ -1095,6 +1213,7 @@ def _scan_file(plant, name, path, aliases):
         return row[i].strip() if i is not None and i < len(row) else ""
 
     units, currencies, freight, codes, descs, dates = {}, {}, {}, set(), {}, []
+    dec_commas = 0
     for row in source[hdr + 1:]:
         vals = [v.strip() for v in row]
         if not any(vals):
@@ -1103,6 +1222,7 @@ def _scan_file(plant, name, path, aliases):
         if TOTAL_RE.search(first) and not cell(row, "quantity"):
             continue
         info["rows"] += 1
+        dec_commas += sum(1 for fld in ("unit_price", "quantity") if _DEC_COMMA.match(cell(row, fld)))
         for store, field in ((units, "purchase_unit"), (currencies, "currency"), (freight, "freight_terms")):
             v = cell(row, field)
             if v:
@@ -1116,6 +1236,9 @@ def _scan_file(plant, name, path, aliases):
             descs.setdefault((cell(row, "item_code"), d), 0)
             descs[(cell(row, "item_code"), d)] += 1
         dates.append(cell(row, "date"))
+    if dec_commas:
+        info["problems"].append(f"{dec_commas} price/quantity value(s) use a decimal comma (for example '35,00'). The skill never guesses a decimal separator: "
+                                "ask the client to re-export with a decimal point, then attach the file again")
     info["units"] = {k: v for k, v in sorted(units.items())}
     info["currencies"] = {k: v["count"] for k, v in sorted(currencies.items())}
     info["freight_terms"] = {k: v["count"] for k, v in sorted(freight.items())}
@@ -1233,13 +1356,31 @@ def _propose(reporting_override=None):
     def propose_item(kind, what, **extra):
         proposals.append({"id": f"P{len(proposals) + 1}", "kind": kind, "source": UNCONFIRMED, "what": what, **extra})
 
-    if len(candidates) < 2:
-        need("plant_files", "Attach at least two plant purchase CSV files (one per site) so prices can be compared.",
-             found=[n for n, _ in candidates])
     scans = []
     for name, path in candidates:
         plant = scope_names.get(name, {}).get("plant") or _plant_name_guess(name)
         scans.append(_scan_file(plant, name, path, aliases))
+    # One plant attached twice (a re-download such as 'plant_A (1).csv') would double that plant's volume: stop and ask.
+    by_plant = {}
+    for (name, path), s in zip(candidates, scans):
+        by_plant.setdefault(s["plant"].strip().lower(), []).append((name, _hash_plant(path)))
+    for entries in by_plant.values():
+        if len(entries) > 1:
+            same = len({h for _, h in entries}) == 1
+            need("file_problem", f"{sorted(n for n, _ in entries)} all look like the same plant" + (" and have identical content" if same else "")
+                 + ". Attach each plant's purchases once (or give the files different plant names).", files=sorted(n for n, _ in entries))
+    # A CSV with no purchase columns at all (notes, an item master) is not a plant: leave it out and say so.
+    def _not_purchases(s):  # no header at all, or no quantity and no price column (notes, an item master)
+        return s["file"] not in scope_names and (s["header_row"] is None or
+                                                 ("quantity" in s["missing_required"] and "unit_price" in s["missing_required"]))
+    ignored = [s for s in scans if _not_purchases(s)]
+    scans = [s for s in scans if not _not_purchases(s)]
+    for s in ignored:
+        need("ignored_file", f"Not used: {s['file']} has no purchase columns, so it is not treated as a plant. If it is a plant file, say so and map its headers.",
+             blocking=False, file=s["file"])
+    if len(scans) < 2:
+        need("plant_files", "Attach at least two plant purchase CSV files (one per site) so prices can be compared.",
+             found=[s["file"] for s in scans])
     for problem in rules["problems"]:
         need("rules_problem", "The rules file could not be used and was ignored: " + problem + " Ask the person to fix or resend it.")
     for s in scans:
@@ -1383,7 +1524,7 @@ def _propose(reporting_override=None):
     status = "GATE_0_NEEDS_INPUT" if blocking else ("GATE_0_CONFIRM_PROPOSALS" if (proposals or needs) else "GATE_0_READY")
     out = {"skill": "cross-site-purchase-comparison", "version": VERSION, "mode": "propose", "status": status,
            "wrote_files": False, "plain_summary": f"{len(blocking)} question(s) only a person can answer, {len(proposals)} proposal(s) to confirm.",
-           "found": {"plant_files": [s["file"] for s in scans], "rules_files": rules["files"], "rules_sections": sorted(rules["sections"]),
+           "found": {"plant_files": [s["file"] for s in scans], "not_used": [s["file"] for s in ignored], "rules_files": rules["files"], "rules_sections": sorted(rules["sections"]),
                      "scope_present": isinstance(scope, dict), "rules_problems": rules["problems"]},
            "scan": [{k: v for k, v in s.items() if k not in ("descriptions", "item_codes")} | {"distinct_descriptions": len(s["descriptions"])} for s in scans],
            "needs": needs, "proposals": proposals}
@@ -1436,13 +1577,15 @@ def _positive_number(v, allow_commas=True):
     m = _LABEL_WORDS.match(text)
     if m:
         text = m.group(1)
+    if not re.fullmatch(r"\d[\d,]*(\.\d+)?|\.\d+", text):  # digits only: no exponent (1e3), no NaN or Infinity, no sign
+        return None
     if "," in text and (not allow_commas or not _THOUSANDS.match(text)):
         return None
     try:
         d = Decimal(text.replace(",", ""))
     except (InvalidOperation, ValueError):
         return None
-    return d if d > 0 else None
+    return d if d.is_finite() and d > 0 else None
 
 
 def _num_text(d):
@@ -1489,6 +1632,8 @@ def _build_setup():
         if need["kind"] in ("plant_files", "file_problem", "rules_problem", "scope_problem"):
             blockers.append(need["ask"])
             ask(need["kind"], need["ask"], "(fix the files, then rerun)")
+        elif need["kind"] == "ignored_file":
+            recorded.append(need["ask"])
 
     # ---- scope -------------------------------------------------------------------------------
     scope_prop = next((p["value"] for p in base["proposals"] if p["kind"] == "scope"), None)
@@ -1567,9 +1712,9 @@ def _build_setup():
             recorded.append(f"unit '{unit}': pack size not known - left out, its lines go to Needs review")
             continue
         number = _positive_number(value)
-        if number is None:
+        if number is None or number != number.to_integral_value():
             tpl_units[unit] = ASK
-            ask("unit_pack_size", f"'{value}' is not a positive number. How many labels are in one '{unit}'?", f"unit_pack_sizes.{unit}", unit=unit)
+            ask("unit_pack_size", f"'{value}' is not a positive whole number. How many labels are in one '{unit}'?", f"unit_pack_sizes.{unit}", unit=unit)
             continue
         tables["unit_conversions"].append({"rule_id": f"UC-{len(tables['unit_conversions']) + 1:03d}", "unit_alias": unit, "plant": "*",
                                            "labels_per_unit": _num_text(number), "note": f"Confirmed by {by}", "source": "user_confirmed"})
@@ -1584,14 +1729,19 @@ def _build_setup():
         cur = need["currency"]
         a = fxs.get(cur) if isinstance(fxs.get(cur), dict) else {}
         rate = _positive_number(a.get("rate"), allow_commas=False) if _answered(a.get("rate")) else None
+        unusual = None
+        if rate is not None and not (Decimal("0.02") <= rate <= 20) and a.get("confirm_unusual") is not True:
+            unusual, rate = rate, None
         as_of = _iso(a.get("as_of")) if _answered(a.get("as_of")) else None
-        tpl_fx[cur] = {"rate": _num_text(rate) if rate else ASK, "as_of": as_of or ASK, "note": a.get("note", "")}
+        tpl_fx[cur] = {"rate": _num_text(rate) if rate else (_num_text(unusual) if unusual else ASK), "as_of": as_of or ASK, "note": a.get("note", ""),
+                       **({"confirm_unusual": True} if a.get("confirm_unusual") is True else {})}
         if rate and as_of and reporting_final:
             tables["fx_rates"].append({"rule_id": f"FX-{len(tables['fx_rates']) + 1:03d}", "currency": cur, "rate_to_reporting": _num_text(rate),
                                        "reporting_currency": reporting_final, "as_of": as_of, "source_note": a.get("note") or f"Confirmed by {by}", "source": "user_confirmed"})
             recorded.append(f"exchange rate {cur} to {reporting_final}: {_num_text(rate)} as of {as_of}")
         else:
-            ask("fx_rate", need["ask"] + " Give the rate with a decimal point (for example 1.08, not 1,08), its date (YYYY-MM-DD) and where it comes from.", f"fx_rates.{cur}", currency=cur)
+            extra = (f" The rate {_num_text(unusual)} is far from the usual range (0.02 to 20): check it is not a typo. If it is really correct, add \"confirm_unusual\": true to that exchange-rate answer." if unusual else "")
+            ask("fx_rate", need["ask"] + " Give the rate with a decimal point (for example 1.08, not 1,08), its date (YYYY-MM-DD) and where it comes from." + extra, f"fx_rates.{cur}", currency=cur)
     if tpl_fx:
         tpl["fx_rates"] = tpl_fx
     # Freight terms and settings
@@ -1657,7 +1807,13 @@ def _build_setup():
             members = {}
             for r in patch["item_map"]:
                 members.setdefault(r["spec_id"], []).append(f"{r['plant']}: '{r['description']}'")
-            lines = " | ".join(f"{sid} = " + "; ".join(members.get(sid, [])) for sid in open_ids)
+            def _members(sid):
+                ms = members.get(sid, [])
+                return "; ".join(ms[:4]) + (f"; ...and {len(ms) - 4} more" if len(ms) > 4 else "")
+            shown = open_ids[:12]
+            lines = " | ".join(f"{sid} = " + _members(sid) for sid in shown)
+            if len(open_ids) > len(shown):
+                lines += f" | ...and {len(open_ids) - len(shown)} more candidate(s) that will be asked after these (full list in the scan)"
             ask("products", "Which of these candidate products are really the same item across plants (approve), and which should be left out? "
                             "Name any single item you want a buyer to review at Gate 2 (hold). Candidates: " + lines, "products",
                 open_products=open_ids)
@@ -2135,6 +2291,16 @@ def _has_staged_scope():
     return any(name in found for name in SCOPE_NAMES) or "setup.json" in found
 
 
+def _has_user_files():
+    """True when any plant CSV, rules file or decisions file is staged. Auto mode must never answer that with the synthetic demo."""
+    names = set(_index(os.curdir))
+    if os.path.isdir(INPUT_DIR) and not os.path.islink(INPUT_DIR):
+        names |= set(_index(INPUT_DIR))
+    if RULES_FILE in names or any(n.startswith("decisions") and n.endswith(".json") for n in names):
+        return True
+    return any(n.lower().endswith(".csv") and n not in NON_PLANT_CSV and not n.startswith(("decisions", "scope")) for n in names)
+
+
 def _parse_mode():
     """Optional --mode {auto,demo,run,propose,setup}; declared in scripts/manifest.json. Never used as a path."""
     import argparse
@@ -2150,10 +2316,20 @@ def main():
         print(json.dumps(_plain(result), indent=2, ensure_ascii=False))
         return 1 if result.get("status") == "ERROR" else 0
     try:
-        use_demo = mode == "demo" or (mode == "auto" and not _has_staged_scope())
+        staged = _has_staged_scope()
+        user_files = mode == "auto" and not staged and _has_user_files()
+        if mode == "auto" and staged and "setup.json" in _index(os.curdir) and not any(n in _index(os.curdir) for n in SCOPE_NAMES):
+            if _build_setup()["questions"]:  # answers still open: return the questions, not a bare error
+                user_files = True
+        use_demo = mode == "demo" or (mode == "auto" and not staged and not user_files)
     except WorkflowError as e:
         print(json.dumps({"status": "ERROR", "error": str(e)}, indent=2))
         return 1
+    if user_files:
+        result = setup()
+        result["auto_mode_note"] = "Files are attached but no scope or setup.json, so auto mode ran Gate 0 setup. The built-in demo is only run with --mode demo or an empty folder."
+        print(json.dumps(_plain(result), indent=2, ensure_ascii=False))
+        return 1 if result.get("status") == "ERROR" else 0
     # demo: embedded synthetic data, in memory. run: staged files. auto: run if a scope file is staged, else demo.
     if use_demo:
         result = demo()
@@ -2161,7 +2337,7 @@ def main():
         return 0 if result["result"] == "PASS" else 1
     result = generate()
     print(json.dumps(_plain(result), indent=2, ensure_ascii=False))
-    return 0 if result.get("status") in ("FINAL", "DRAFT", "STOPPED_AT_GATE_0", "STOPPED_AT_GATE_1", "STOPPED_RECONCILIATION") else 1
+    return 0 if result.get("status") in ("FINAL", "DRAFT", "STOPPED_AT_GATE_0", "STOPPED_AT_GATE_1", "STOPPED_RECONCILIATION", "STOPPED_NO_LINES_IN_WINDOW") else 1
 
 
 if __name__ == "__main__":
