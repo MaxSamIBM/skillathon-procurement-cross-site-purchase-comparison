@@ -300,5 +300,44 @@ class Medium(Base):
         self.assertIn("answers given by Analyst", r["case_card"]["gate0"])
 
 
+
+class Holds(Base):
+    def build(self, hold):
+        d = self.tmp()
+        for n in PLANTS:
+            shutil.copy(os.path.join(EX, "inputs_csv", n), d)
+        tpl = run(d, "setup")["setup_template"]
+        tpl.update(confirmed_by="Procurement consultant", category="packaging-labels", reporting_currency="USD",
+                   window={"start": "2025-11-01", "end": "2026-10-31"},
+                   unit_pack_sizes={"M": 1000, "RL (500)": 500, "ROLL": None, "ROLL-1000": 1000, "ROLL-500": 500},
+                   fx_rates={"EUR": {"rate": "1.08", "as_of": "2026-01-01", "note": "s"}},
+                   products={"approve": ["SPEC-1"], "leave_out": ["SPEC-2", "SPEC-3"], "hold_for_gate2": hold})
+        tpl["confirm"] = {k: True for k in tpl["confirm"]}
+        put_json(d, "setup.json", tpl)
+        return d, run(d, "setup")
+
+    def test_hold_with_short_plant_name_stays_held(self):
+        for name in ("D", "Plant D", "plant d"):
+            d, r = self.build([{"plant": name, "description": "Lbl wht spec X"}])
+            self.assertEqual(r["status"], "SETUP_READY", (name, r))
+            row = next(i for i in r["files"]["rules.json"]["item_map"] if i["plant"] == "Plant D" and i["description"] == "Lbl wht spec X")
+            self.assertEqual((row["status"], row["source"]), ("proposed", "agent_proposed"), name)
+
+    def test_held_plant_d_is_out_of_the_comparison_and_in_the_gate2_queue(self):
+        d, r = self.build([{"plant": "D", "description": "Lbl wht spec X"}])
+        tpl = json.load(open(os.path.join(d, "setup.json")))
+        tpl["approval"] = r["approval_template"]
+        put_json(d, "setup.json", tpl)
+        out = run(d, "run")
+        self.assertEqual(out["status"], "DRAFT", out)
+        self.assertEqual([o["plant"] for o in out["opportunities"]], ["Plant A"])
+        self.assertEqual([q["plant"] for q in out["gate2_queue"]], ["Plant D"])
+
+    def test_a_hold_that_matches_nothing_is_a_question_not_an_approval(self):
+        d, r = self.build([{"plant": "Plant Z", "description": "Lbl wht spec X"}])
+        self.assertEqual(r["status"], "SETUP_NEEDS_INPUT")
+        self.assertIn("match no candidate item", " ".join(q["ask"] for q in r["questions"]))
+
+
 if __name__ == "__main__":
     unittest.main()

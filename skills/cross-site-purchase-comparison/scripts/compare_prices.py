@@ -21,7 +21,7 @@ import sys
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-VERSION = "0.7.4"
+VERSION = "0.7.5"
 RULE_FILES = ("columns.json", "settings.json", "specs.csv", "item_map.csv",
               "spec_equivalences.csv", "abbreviations.csv", "unit_conversions.csv", "fx_rates.csv")
 RULES_FILE = "rules.json"
@@ -203,6 +203,11 @@ def _hash(path):
 
 def _norm(s):
     return re.sub(r"[^a-z0-9]+", " ", str(s if s is not None else "").lower()).strip()
+
+
+def _plant_key(s):
+    """'Plant D', 'plant d' and 'D' all give 'd', so a hold written with a short plant name still matches."""
+    return re.sub(r"^plant\s+", "", str(s if s is not None else "").strip().lower()).strip()
 
 
 def _norm_unit(s):
@@ -1796,7 +1801,14 @@ def _build_setup():
         prod = ans.get("products") if isinstance(ans.get("products"), dict) else {}
         approve = [str(x) for x in (prod.get("approve") or []) if _answered(x)]
         leave = [str(x) for x in (prod.get("leave_out") or []) if _answered(x)]
-        hold = {(str(h.get("plant", "")).strip().lower(), _norm(h.get("description", ""))) for h in (prod.get("hold_for_gate2") or []) if isinstance(h, dict)}
+        hold_in = [h for h in (prod.get("hold_for_gate2") or []) if isinstance(h, dict)]
+        hold = {(_plant_key(h.get("plant", "")), _norm(h.get("description", ""))) for h in hold_in}
+        known_items = {(_plant_key(r["plant"]), _norm(r["description"])) for r in patch["item_map"]}
+        stray_holds = [f"{h.get('plant', '?')} / '{h.get('description', '?')}'" for h in hold_in
+                       if (_plant_key(h.get("plant", "")), _norm(h.get("description", ""))) not in known_items]
+        if stray_holds:
+            ask("products", f"These hold-for-Gate-2 entries match no candidate item: {stray_holds}. Give the plant name and the exact description as listed in the candidates. "
+                            "An item you meant to hold is never approved silently.", "products.hold_for_gate2")
         spec_ids = [s["spec_id"] for s in patch["specs"]]
         unknown = [x for x in approve + leave if x not in spec_ids]
         if unknown:
@@ -1828,7 +1840,7 @@ def _build_setup():
             else:
                 tables["specs"].append({"spec_id": sid, "spec_name": spec_name[sid], "source": UNCONFIRMED})
             for r in [x for x in patch["item_map"] if x["spec_id"] == sid]:
-                key = (r["plant"].strip().lower(), _norm(r["description"]))
+                key = (_plant_key(r["plant"]), _norm(r["description"]))
                 row = dict(r)
                 if sid in approve and key not in hold:
                     row.update(status="approved", approved_by=by, source="user_confirmed")
