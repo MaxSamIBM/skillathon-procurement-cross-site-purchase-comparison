@@ -94,6 +94,104 @@ class Setup(unittest.TestCase):
         self.assertEqual(r["status"], "SETUP_NEEDS_INPUT")
         self.assertIn("ROLL-500", " ".join(q["ask"] for q in r["questions"]))
 
+    def held_candidate(self, d, plant="Plant D"):
+        tpl = self.answered(d)
+        tpl["fx_rates"]["EUR"].update(as_of="2026-10-31", note="Repository synthetic example rules pack; illustrative demo rate")
+        tpl["products"] = {"approve": ["SPEC-1", "SPEC-2"], "leave_out": [],
+                           "hold_for_gate2": [{"plant": plant, "description": "Etikett weiss"}]}
+        write(d, "setup.json", tpl)
+        return tpl
+
+    def test_a_held_standalone_candidate_resolves_setup_for_each_plant_alias(self):
+        for plant in ("Plant D", "plant d", "D"):
+            with self.subTest(plant=plant):
+                d = self.folder()
+                self.held_candidate(d, plant)
+                r = run(d, "setup")
+                self.assertEqual(r["status"], "SETUP_READY", r.get("questions"))
+                self.assertEqual(r["questions"], [])
+                pack = r["files"]["rules.json"]
+                row = next(x for x in pack["item_map"] if x["description"] == "Etikett weiss")
+                self.assertEqual((row["spec_id"], row["status"], row["source"], row["approved_by"]),
+                                 ("SPEC-3", "proposed", "agent_proposed", ""))
+                spec = next(x for x in pack["specs"] if x["spec_id"] == "SPEC-3")
+                self.assertEqual(spec["source"], "agent_proposed")
+                self.assertTrue(any("Etikett weiss" in x and "held" in x for x in r["recorded"]))
+                self.assertIn("held", r["case_card_text"])
+
+    def test_holding_one_member_does_not_resolve_an_unanswered_group(self):
+        d = self.folder()
+        tpl = self.held_candidate(d)
+        tpl["products"]["approve"] = ["SPEC-2"]
+        tpl["products"]["hold_for_gate2"].append({"plant": "Plant D", "description": "Lbl wht spec X"})
+        write(d, "setup.json", tpl)
+        r = run(d, "setup")
+        self.assertEqual(r["status"], "SETUP_NEEDS_INPUT")
+        self.assertEqual([q["open_products"] for q in r["questions"] if "open_products" in q], [["SPEC-1"]])
+
+    def test_a_held_candidate_cannot_also_be_left_out(self):
+        d = self.folder()
+        tpl = self.held_candidate(d)
+        tpl["products"]["leave_out"] = ["SPEC-3"]
+        write(d, "setup.json", tpl)
+        r = run(d, "setup")
+        self.assertEqual(r["status"], "SETUP_NEEDS_INPUT")
+        self.assertIn("both left out and held", " ".join(q["ask"] for q in r["questions"]))
+        self.assertEqual(r["wrote_files"], [])
+
+    def test_a_fully_held_group_needs_a_gate2_decision_for_every_member(self):
+        d = self.folder()
+        tpl = self.held_candidate(d)
+        held = [
+            {"plant": "Plant A", "description": "Product label, white, specification X"},
+            {"plant": "Plant B", "description": "White label, specification X"},
+            {"plant": "Plant D", "description": "Lbl wht spec X"}]
+        tpl["products"] = {"approve": ["SPEC-2"], "leave_out": ["SPEC-3"], "hold_for_gate2": held}
+        write(d, "setup.json", tpl)
+        setup = run(d, "setup")
+        self.assertEqual(setup["status"], "SETUP_READY", setup.get("questions"))
+        tpl["approval"] = setup["approval_template"]
+        write(d, "setup.json", tpl)
+        decisions = [{**item, "spec_id": "SPEC-1", "decision": "approve", "by": "Category buyer"} for item in held]
+        write(d, "decisions.json", {"match_decisions": decisions[:1],
+                                    "gate3": {"approved": True, "by": "Procurement lead"}})
+        partial = run(d, "run")
+        self.assertEqual(partial["status"], "DRAFT", partial)
+        self.assertEqual(partial["rules_provenance"]["agent_proposed"], 3)  # two items and their specification
+        self.assertEqual({q["plant"] for q in partial["gate2_queue"]}, {"Plant B", "Plant D"})
+        write(d, "decisions.json", {"match_decisions": decisions,
+                                    "gate3": {"approved": True, "by": "Procurement lead"}})
+        final = run(d, "run")
+        self.assertEqual(final["status"], "FINAL", final)
+        self.assertEqual(final["rules_provenance"]["agent_proposed"], 0)
+
+    def test_held_candidate_stays_in_gate2_and_can_be_approved_or_rejected(self):
+        for decision in ("approve", "reject"):
+            with self.subTest(decision=decision):
+                d = self.folder()
+                tpl = self.held_candidate(d)
+                setup = run(d, "setup")
+                self.assertEqual(setup["status"], "SETUP_READY", setup.get("questions"))
+                self.assertEqual(run(d, "run")["status"], "STOPPED_AT_GATE_0")
+                tpl["approval"] = setup["approval_template"]
+                write(d, "setup.json", tpl)
+                write(d, "decisions.json", {"gate3": {"approved": True, "by": "Procurement lead"}})
+                draft = run(d, "run")
+                self.assertEqual(draft["status"], "DRAFT", draft)
+                self.assertEqual([(q["plant"], q["description"], q["proposed_spec"]) for q in draft["gate2_queue"]],
+                                 [("Plant D", "Etikett weiss", "SPEC-3")])
+                self.assertNotIn("plant_D_extract.csv / row 3", json.dumps(draft["opportunities"]))
+                self.assertEqual([o["scenario_saving"] for o in draft["opportunities"]], ["20000.00", "2112.00"])
+                write(d, "decisions.json", {
+                    "match_decisions": [{"plant": "Plant D", "description": "Etikett weiss", "spec_id": "SPEC-3",
+                                         "decision": decision, "by": "Category buyer"}],
+                    "gate3": {"approved": True, "by": "Procurement lead"}})
+                final = run(d, "run")
+                self.assertEqual(final["status"], "FINAL", final)
+                self.assertEqual(final["gate2_queue"], [])
+                self.assertEqual(final["rules_provenance"]["agent_proposed"], 0)
+                self.assertEqual(final["opportunities"], draft["opportunities"])
+
     def approve(self, d):
         """Gate 0 as the agent does it: build the files, then copy the approval token into setup.json unchanged."""
         write(d, "setup.json", self.answered(d))

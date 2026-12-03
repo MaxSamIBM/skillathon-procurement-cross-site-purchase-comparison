@@ -21,10 +21,10 @@ allowed-tools:
   - stage_blueprint_to_temp
   - stage_artifact_to_temp
 metadata:
-  version: 0.7.5
+  version: 0.7.6
 ---
 
-# cross-site-purchase-comparison (v0.7.5)
+# cross-site-purchase-comparison (v0.7.6)
 
 **Business question:** *Are different parts of the client paying different prices for the same thing, and which differences are worth investigating?*
 
@@ -168,7 +168,7 @@ On some turns the working folder is empty: the earlier uploads and even `setup.j
 
 ### Tags: why answered means confirmed
 
-The script tags every rule it builds from an answer as `"source": "user_confirmed"`. You never set tags. The one thing that stays `agent_proposed` is a match the person chose to **hold for Gate 2**; it becomes confirmed when they approve it there. So after the person approves at step 4, every rule built from their answers is final and factual.
+The script tags confirmed rules as `"source": "user_confirmed"`. You never set tags. A match the person chose to **hold for Gate 2**, and a candidate specification whose items are all held, stay `agent_proposed`. These are pending review, even after the person approves the rules and scope. Gate 2 decisions resolve the held matches; a held specification is resolved once every mapped item has been decided.
 
 You may suggest but must ask about: column mapping, scope, candidate products, abbreviations, standard settings. You must never fill in: **pack sizes**, **FX rates**, **which specifications are equivalent**, the category. If the person states a value in chat ("a roll is 500 labels, use 1.08 for EUR"), that is their answer: record it. If they upload rules in another form (a spreadsheet, a price list), read it with `read_temp_file`, map it into `setup.json`, and show them what you recorded.
 
@@ -234,7 +234,7 @@ Use only if `run_skill_script` is blocked for this skill and the user agrees to 
 ## Ready for another client
 Change only: the plant exports, `scope.json`, the rules pack (headers, specifications and item map, unit conversions, FX, bands) and `decisions.json`. No code changes. Replace the synthetic rules with the client's; never put client data in this folder.
 
-## What the script now refuses (v0.7.5)
+## What the script now refuses (v0.7.6)
 
 Report these messages to the person as they are. Do not work around them and do not edit the files to make them go away.
 
@@ -250,7 +250,7 @@ Report these messages to the person as they are. Do not work around them and do 
 - **A window that excludes every line.** The run stops with `STOPPED_NO_LINES_IN_WINDOW` and shows the date range the files hold. Ask the person to check the window. Never widen it yourself.
 - **Row-count-only reconciliation.** If a plant file has no total row, R1 says "row count only (no stated total to check)". Say so; do not describe it as fully reconciled.
 - **Two scope sources.** If `scope.json` is attached next to `setup.json`, the Gate 0 message names it. Attach only one.
-- **Holds.** A `hold_for_gate2` entry may name the plant as `Plant D`, `plant d` or `D`. An entry that matches no candidate item becomes a question. A held item is never approved silently. After building, check the printed `item_map`: a held row must show status `proposed` and source `agent_proposed`. If it shows `approved`, stop and tell the person.
+- **Holds.** A `hold_for_gate2` entry may name the plant as `Plant D`, `plant d` or `D`. Holding every item in a candidate answers its setup question without approving the candidate; holding only some items leaves its other items unanswered unless the candidate is also approved. An entry that matches no candidate item, or a candidate both held and left out, becomes a question. A held item is never approved silently. After building, check the printed `item_map`: a held row must show status `proposed` and source `agent_proposed`. If it shows `approved`, stop and tell the person.
 - **Who answered and who approved.** The report and case card record both the role that gave the answers and the role that approved Gate 0.
 
 ## Expected figures on the synthetic data
@@ -264,7 +264,7 @@ The savings are the same on both paths. The line counts differ, because on the G
 
 Both paths give $20,000 (Plant A) and, after Gate 2, $2,112 (Plant D).
 
-## Limits of v0.7.5 (be honest with the client)
+## Limits of v0.7.6 (be honest with the client)
 - One category (packaging labels), one price basis (per 1,000 labels), CSV input only. Excel files must be exported to CSV first.
 - Savings are scenarios. They don't confirm that a price is available at another plant's volume, location or terms. A buyer must confirm.
 - Column mapping uses exact aliases plus a person; there is no fuzzy header guessing.

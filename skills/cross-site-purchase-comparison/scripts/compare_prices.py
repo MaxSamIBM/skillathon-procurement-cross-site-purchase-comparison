@@ -21,7 +21,7 @@ import sys
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-VERSION = "0.7.5"
+VERSION = "0.7.6"
 RULE_FILES = ("columns.json", "settings.json", "specs.csv", "item_map.csv",
               "spec_equivalences.csv", "abbreviations.csv", "unit_conversions.csv", "fx_rates.csv")
 RULES_FILE = "rules.json"
@@ -353,13 +353,22 @@ def _rules_source(use_setup=True):
 
 def _provenance(columns, settings, tables, decided=frozenset()):
     """Count rules by where they came from. Rows tagged source=agent_proposed are unconfirmed.
-    A proposed item_map row that a person has since decided at Gate 2 counts as confirmed."""
+    Gate 2 decisions resolve proposed item_map rows, and a proposed specification once
+    every mapped item has been decided. The original rules and approval hashes stay unchanged."""
     counts = {"user_confirmed": 0, "agent_proposed": 0, "untagged": 0}
     pending = []
+    spec_members = {}
+    for row in tables.get("item_map", []):
+        spec_members.setdefault(row["spec_id"], []).append(row)
+    decided_specs = {sid for sid, members in spec_members.items()
+                     if all((str(r.get("plant", "")).strip().lower(), _norm(r.get("description", ""))) in decided
+                            for r in members)}
     for name, rows in [("columns", [columns]), ("settings", [settings])] + list(tables.items()):
         for i, row in enumerate(rows, 1):
             tag = str(row.get("source", "")).strip().lower() if isinstance(row, dict) else ""
             if tag == UNCONFIRMED and name == "item_map" and (str(row.get("plant", "")).strip().lower(), _norm(row.get("description", ""))) in decided:
+                counts["user_confirmed"] += 1
+            elif tag == UNCONFIRMED and name == "specs" and row.get("spec_id") in decided_specs:
                 counts["user_confirmed"] += 1
             elif tag == UNCONFIRMED:
                 counts["agent_proposed"] += 1
@@ -1813,14 +1822,20 @@ def _build_setup():
         unknown = [x for x in approve + leave if x not in spec_ids]
         if unknown:
             ask("products", f"Unknown product id(s) {unknown}; the candidates are {spec_ids}.", "products")
-        open_ids = [s for s in spec_ids if s not in approve and s not in leave]
+        members = {}
+        for r in patch["item_map"]:
+            members.setdefault(r["spec_id"], []).append(r)
+        held_specs = {sid for sid, rows in members.items()
+                      if all((_plant_key(r["plant"]), _norm(r["description"])) in hold for r in rows)}
+        conflicting_holds = [sid for sid in leave if any(
+            (_plant_key(r["plant"]), _norm(r["description"])) in hold for r in members.get(sid, []))]
+        if conflicting_holds:
+            ask("products", f"Product(s) {conflicting_holds} are both left out and held for Gate 2. Choose one action; a held item is never silently excluded.", "products")
+        open_ids = [s for s in spec_ids if s not in approve and s not in leave and s not in held_specs]
         tpl["products"] = {"approve": approve, "leave_out": leave, "hold_for_gate2": [dict(plant=h["plant"], description=h["description"]) for h in (prod.get("hold_for_gate2") or []) if isinstance(h, dict)]}
         if open_ids:
-            members = {}
-            for r in patch["item_map"]:
-                members.setdefault(r["spec_id"], []).append(f"{r['plant']}: '{r['description']}'")
             def _members(sid):
-                ms = members.get(sid, [])
+                ms = [f"{r['plant']}: '{r['description']}'" for r in members.get(sid, [])]
                 return "; ".join(ms[:4]) + (f"; ...and {len(ms) - 4} more" if len(ms) > 4 else "")
             shown = open_ids[:12]
             lines = " | ".join(f"{sid} = " + _members(sid) for sid in shown)
@@ -1844,7 +1859,7 @@ def _build_setup():
                 row = dict(r)
                 if sid in approve and key not in hold:
                     row.update(status="approved", approved_by=by, source="user_confirmed")
-                elif sid in approve:
+                elif key in hold:
                     row.update(status="proposed", approved_by="", source=UNCONFIRMED)
                     recorded.append(f"'{r['description']}' ({r['plant']}): held for the buyer at Gate 2")
                 tables["item_map"].append(row)
@@ -1864,7 +1879,7 @@ def setup():
     qs = built["questions"]
     out = {"skill": "cross-site-purchase-comparison", "version": VERSION, "mode": "setup",
            "status": "SETUP_NEEDS_INPUT" if qs else "SETUP_READY",
-           "plain_summary": (f"{len(qs)} question(s) still open." if qs else "Everything is answered. rules.json and scope.json are built and tagged user_confirmed."),
+           "plain_summary": (f"{len(qs)} question(s) still open." if qs else "Everything is answered. rules.json and scope.json are built. Confirmed rules are tagged user_confirmed; held candidates stay agent_proposed for Gate 2."),
            "questions": qs, "recorded": built["recorded"], "setup_template": built["template"], "wrote_files": []}
     plants = _plant_card(built["base"]["scan"])
     out["case_card_text"] = _case_text(plants, "open", "", "", built["recorded"], len(qs), None, _setup_answers() or None)
